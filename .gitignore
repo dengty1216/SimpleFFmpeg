@@ -1,0 +1,13 @@
+# 构建目录
+/build/
+build/
+
+# Visual Studio / CMake 生成
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.sln
+*.vcxproj
+*.vcxproj.*
