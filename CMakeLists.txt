@@ -71,3 +71,12 @@ if(MSVC)
         VS_DEBUGGER_ENVIRONMENT "PATH=${FFMPEG_BIN_DIR};%PATH%"
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
+
+# F5 调试时传给 player.exe 的参数，空值表示照旧启动窗口。
+# 用法：命令行 -DPLAYER_DEBUG_ARGS="--probe ..."，
+#       或在 VS 的 CMake 设置里改 PLAYER_DEBUG_ARGS 缓存项，F5 直接进命令行模式。
+set(PLAYER_DEBUG_ARGS "" CACHE STRING "F5 调试时传给 player.exe 的命令行参数")
+if(MSVC)
+    set_target_properties(player PROPERTIES
+        VS_DEBUGGER_COMMAND_ARGUMENTS "${PLAYER_DEBUG_ARGS}")
+endif()

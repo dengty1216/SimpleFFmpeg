@@ -1,6 +1,7 @@
 # 构建目录
 /build/
 build/
+probe_out/
 
 # Visual Studio / CMake 生成
 .vs/

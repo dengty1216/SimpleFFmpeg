@@ -5,6 +5,10 @@
 
 #include <QApplication>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "app/ProbeRunner.h"
 #include "media/FfmpegRuntime.h"
 #include "ui/MainWindow.h"
@@ -38,6 +42,11 @@ int runSelfTest()
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+    // 源码与字面量都是 UTF-8（/utf-8），控制台默认是 936(GBK)，不切就会乱码
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+
     player::app::ProbeOptions probeOptions;
     bool hasProbeCommand = false;
 
