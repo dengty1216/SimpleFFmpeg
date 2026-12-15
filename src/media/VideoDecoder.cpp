@@ -208,15 +208,20 @@ bool VideoDecoder::convertToRgba(core::FrameInfo& out, std::string& error)
     std::uint8_t* destination[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
     const int destinationStride[4] = {out.stride, 0, 0, 0};
 
-    sws_scale(m_sws, m_frame->data, m_frame->linesize, 0, m_frame->height,
-              destination, destinationStride);
+    const int written = sws_scale(m_sws, m_frame->data, m_frame->linesize, 0, m_frame->height,
+                                  destination, destinationStride);
+    // 正常时返回写出的行数，应等于目标高度；不等于说明上下文或参数异常
+    if (written != height) {
+        error = "sws_scale 输出行数异常: " + std::to_string(written) + " / " + std::to_string(height);
+        return false;
+    }
 
-    // frame->pts 用的是该流的时间基，乘 time_base 才是时间，统一换算到微秒
-    if (m_frame->pts != AV_NOPTS_VALUE && m_stream.timeBase.den > 0) {
+    // frame->pts 用的是该流的时间基，乘 time_base 才是时间，统一换算到微秒。
+    // 缺失时只置 hasPts=false，不要把无意义的 0 当成真实时间戳。
+    out.hasPts = (m_frame->pts != AV_NOPTS_VALUE && m_stream.timeBase.den > 0);
+    if (out.hasPts) {
         const AVRational timeBase = {m_stream.timeBase.num, m_stream.timeBase.den};
         out.ptsUs = av_rescale_q(m_frame->pts, timeBase, AV_TIME_BASE_Q);
-    } else {
-        out.ptsUs = 0;
     }
 
     return true;

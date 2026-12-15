@@ -86,18 +86,25 @@ int runProbe(const ProbeOptions& options)
 
     long long frameCount = 0;
     long long savedCount = 0;
-    long long firstPtsUs = -1;
-    long long lastPtsUs = -1;
+    long long firstPtsUs = 0;
+    long long lastPtsUs = 0;
+    long long missingPtsCount = 0;
+    bool      hasPts = false;      // 用独立布尔量判断"是否见过 PTS"，不能用 -1 当哨兵
     double    totalDecodeMs = 0.0;
     bool      failed = false;
 
     // 处理一轮产出的帧：统计 + 前 N 帧落盘
     const auto handleFrames = [&](double costMs) {
         for (const auto& frame : frames) {
-            if (firstPtsUs < 0) {
-                firstPtsUs = frame.ptsUs;
+            if (frame.hasPts) {
+                if (!hasPts) {
+                    firstPtsUs = frame.ptsUs;
+                    hasPts = true;
+                }
+                lastPtsUs = frame.ptsUs;
+            } else {
+                ++missingPtsCount;
             }
-            lastPtsUs = frame.ptsUs;
             ++frameCount;
 
             if (savedCount < options.saveFrameCount) {
@@ -168,10 +175,17 @@ int runProbe(const ProbeOptions& options)
     std::printf("\n[probe] ---------- summary ----------\n");
     std::printf("[probe] frames      : %lld\n", frameCount);
     std::printf("[probe] png saved   : %lld -> %s\n", savedCount, options.outputDir.c_str());
-    if (frameCount > 0) {
+    if (hasPts) {
         std::printf("[probe] first pts   : %.3f ms\n", firstPtsUs / 1000.0);
         std::printf("[probe] last pts    : %.3f ms\n", lastPtsUs / 1000.0);
         std::printf("[probe] pts span    : %.3f ms\n", (lastPtsUs - firstPtsUs) / 1000.0);
+    } else if (frameCount > 0) {
+        std::printf("[probe] pts         : 所有帧都缺失 PTS，无法统计时间跨度\n");
+    }
+    if (missingPtsCount > 0) {
+        std::printf("[probe] 缺失 PTS 的帧: %lld\n", missingPtsCount);
+    }
+    if (frameCount > 0) {
         std::printf("[probe] avg decode  : %.3f ms/frame (含 sws 转换)\n",
                     totalDecodeMs / static_cast<double>(frameCount));
     }

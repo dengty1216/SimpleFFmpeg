@@ -50,6 +50,9 @@ struct FrameInfo {
     int                          width = 0;
     int                          height = 0;
     std::int64_t                 ptsUs = 0;   // 显示时间戳，单位微秒
+    // 源帧可能没有 PTS（AV_NOPTS_VALUE）。此时 ptsUs 无意义，必须靠这个标志判断，
+    // 不能用 ptsUs == 0 或负数来推断，因为 0 是合法时间戳、负数也是合法值域。
+    bool                         hasPts = false;
     int                          stride = 0;  // 每行字节数
     std::vector<std::uint8_t>    rgba;
 };
