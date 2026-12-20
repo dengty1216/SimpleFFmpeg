@@ -8,11 +8,13 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLayout>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScreen>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 
 namespace player::ui {
@@ -110,37 +112,100 @@ void MainWindow::fitWindowToVideo()
         return;
     }
 
-    // 窗口里除画面区以外的固定占用：工具栏、状态行、边距
-    const QSize chrome = size() - m_video->size();
-    const QSize currentVideo = m_video->size();
-    if (currentVideo.width() <= 0 || currentVideo.height() <= 0) {
+    // 最大化/全屏时 resize() 只修改“恢复尺寸”，不会改变当前窗口，
+    // 保留用户窗口状态，直接跳过自动对齐
+    if (isMaximized() || isFullScreen()) {
         return;
     }
 
+    // 窗口刚构造、尚未显示时布局可能还没计算完，先强制激活，
+    // 保证下面的画面区尺寸与 chrome 差值有效
+    if (QLayout* rootLayout = layout()) {
+        rootLayout->activate();
+    }
+
+    // 窗口里除画面区以外的固定占用：工具栏、状态行、边距、布局间距
+    const QSize videoArea = m_video->size();
+    if (videoArea.width() <= 0 || videoArea.height() <= 0) {
+        return;
+    }
+    const QSize chrome = size() - videoArea;
+    // 标题栏与窗口边框不在客户区 size() 内，单独预留
+    const QSize frameExtra = frameGeometry().size() - size();
+
+    const int minWidth = std::max(1, m_video->minimumWidth());
+    const int minHeight = std::max(1, m_video->minimumHeight());
+
     // 沿用当前画面区宽度，按视频比例算高度，使画面区与视频比例一致
-    int targetWidth = currentVideo.width();
+    int targetWidth = std::max(videoArea.width(), minWidth);
     int targetHeight = static_cast<int>(
         std::lround(static_cast<double>(targetWidth) * videoSize.height() / videoSize.width()));
+    if (targetHeight < minHeight) {
+        targetHeight = minHeight;
+        targetWidth = static_cast<int>(std::lround(
+            static_cast<double>(targetHeight) * videoSize.width() / videoSize.height()));
+    }
 
-    // 限制在屏幕可用范围内（留 10% 余量），避免超高/超宽视频把窗口撑出屏幕
+    // 限制在屏幕可用范围内（留 10% 余量），宽高都扣除固定占用与窗口装饰
     if (QScreen* s = screen()) {
         const QRect avail = s->availableGeometry();
-        const int maxWidth = static_cast<int>(avail.width() * 0.9);
-        const int maxHeight = static_cast<int>(avail.height() * 0.9) - chrome.height();
+        const int maxContentWidth = std::max(
+            1, static_cast<int>(avail.width() * 0.9) - chrome.width() - frameExtra.width());
+        const int maxContentHeight = std::max(
+            1, static_cast<int>(avail.height() * 0.9) - chrome.height() - frameExtra.height());
 
-        if (maxHeight > 0 && targetHeight > maxHeight) {
-            targetHeight = maxHeight;
+        if (targetHeight > maxContentHeight) {
+            targetHeight = maxContentHeight;
             targetWidth = static_cast<int>(std::lround(
                 static_cast<double>(targetHeight) * videoSize.width() / videoSize.height()));
         }
-        if (targetWidth > maxWidth) {
-            targetWidth = maxWidth;
+        if (targetWidth > maxContentWidth) {
+            targetWidth = maxContentWidth;
             targetHeight = static_cast<int>(std::lround(
                 static_cast<double>(targetWidth) * videoSize.height() / videoSize.width()));
         }
+        // 极端宽高比下，屏幕上限可能与最小尺寸冲突：保证不低于最小尺寸，
+        // 避免 resize() 被布局钳制后画面区比例与视频不一致
+        if (targetWidth < minWidth) {
+            targetWidth = minWidth;
+            targetHeight = static_cast<int>(std::lround(
+                static_cast<double>(targetWidth) * videoSize.height() / videoSize.width()));
+        }
+        if (targetHeight < minHeight) {
+            targetHeight = minHeight;
+            targetWidth = static_cast<int>(std::lround(
+                static_cast<double>(targetHeight) * videoSize.width() / videoSize.height()));
+        }
     }
 
+    const QRect oldFrame = frameGeometry();
     resize(targetWidth + chrome.width(), targetHeight + chrome.height());
+
+    // 只改大小会让靠右/靠下的窗口右下角跑出屏幕：
+    // 按新尺寸推算外框，把窗口整体夹回可用区域
+    if (QScreen* s = screen()) {
+        const QRect avail = s->availableGeometry();
+        QRect frame = oldFrame;
+        frame.setSize(QSize(targetWidth + chrome.width(), targetHeight + chrome.height()) + frameExtra);
+
+        int dx = 0;
+        int dy = 0;
+        if (frame.right() > avail.right()) {
+            dx = avail.right() - frame.right();
+        }
+        if (frame.left() + dx < avail.left()) {
+            dx = avail.left() - frame.left();
+        }
+        if (frame.bottom() > avail.bottom()) {
+            dy = avail.bottom() - frame.bottom();
+        }
+        if (frame.top() + dy < avail.top()) {
+            dy = avail.top() - frame.top();
+        }
+        if (dx != 0 || dy != 0) {
+            move(pos() + QPoint(dx, dy));
+        }
+    }
 }
 
 void MainWindow::updateUiState()
