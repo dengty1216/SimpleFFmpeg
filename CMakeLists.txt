@@ -48,22 +48,34 @@ target_compile_definitions(player_media PRIVATE PLAYER_MEDIA_INTERNAL=1)
 # PRIVATE：FFmpeg 的包含路径与导入库不外传给任何上层模块
 target_link_libraries(player_media PRIVATE ffmpeg::sdk player_core)
 
+# ------------------------------------------------------------------ 应用层
+# 播放驱动与命令行验证。依赖 Qt Core/Gui，但不依赖任何界面控件。
+add_library(player_app STATIC
+    src/app/PlayerController.cpp
+    src/app/PlayerController.h
+    src/app/ProbeRunner.cpp
+    src/app/ProbeRunner.h
+)
+target_include_directories(player_app PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(player_app PUBLIC Qt6::Core Qt6::Gui player_media)
+
 # ------------------------------------------------------------------- UI 层
 # 只依赖 player_media 的公开头文件，看不到 FFmpeg。
+# player_app 以 PRIVATE 方式链接：界面头文件里只出现前向声明。
 add_library(player_ui STATIC
     src/ui/MainWindow.cpp
     src/ui/MainWindow.h
+    src/ui/VideoWidget.cpp
+    src/ui/VideoWidget.h
 )
 target_include_directories(player_ui PUBLIC "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(player_ui PUBLIC Qt6::Widgets player_media)
+target_link_libraries(player_ui PUBLIC Qt6::Widgets player_media PRIVATE player_app)
 
 # -------------------------------------------------------------- 可执行文件
 add_executable(player
     src/main.cpp
-    src/app/ProbeRunner.cpp
-    src/app/ProbeRunner.h
 )
-target_link_libraries(player PRIVATE player_ui player_media)
+target_link_libraries(player PRIVATE player_ui player_app)
 
 # 调试期不复制 129 MiB 的 DLL，改为把 SDK 的 bin 注入调试环境的 PATH
 if(MSVC)

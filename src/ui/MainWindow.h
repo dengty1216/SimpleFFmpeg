@@ -1,14 +1,22 @@
 #pragma once
 
+#include <QString>
 #include <QWidget>
 
+class QCheckBox;
 class QLabel;
-class QPlainTextEdit;
+class QPushButton;
+
+namespace player::app {
+class PlayerController;
+}
 
 namespace player::ui {
 
-// 阶段 S0 的主窗口：只负责证明 Qt 与 FFmpeg 能在同一进程共存，
-// 并把运行库版本、编译配置显示出来，作为后续阶段的排错基线。
+class VideoWidget;
+
+// S2 的主窗口：打开文件、播放/暂停、显示画面。
+// 只负责界面，播放逻辑全部在 app::PlayerController 里。
 class MainWindow : public QWidget {
     Q_OBJECT
 
@@ -17,10 +25,20 @@ public:
 
 private:
     void setupUi();
-    void fillRuntimeInfo();
+    void openMediaFile();
+    void fitWindowToVideo();
+    void updateUiState();
+    void showError(const QString& message);
 
-    QLabel*         m_versionLabel = nullptr;
-    QPlainTextEdit* m_configView = nullptr;
+    player::app::PlayerController* m_controller = nullptr;
+    VideoWidget*                   m_video = nullptr;
+    QPushButton*                   m_openButton = nullptr;
+    QPushButton*                   m_playButton = nullptr;
+    QCheckBox*                     m_fillCheck = nullptr;
+    QLabel*                        m_infoLabel = nullptr;
+    QLabel*                        m_statusLabel = nullptr;
+
+    QString m_currentFile;
 };
 
 }  // namespace player::ui
