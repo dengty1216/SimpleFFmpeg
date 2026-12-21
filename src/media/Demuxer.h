@@ -10,6 +10,18 @@ namespace player::media {
 
 class Packet;
 
+// 读包结果：
+//   Ok          —— 读到一个包
+//   EndOfStream —— 文件/流已结束
+//   TryAgain    —— 暂时没有数据（网络流常见；本地文件一般不会出现）
+//   Error       —— 真出错，error 出参带原因
+enum class ReadResult {
+    Ok,
+    EndOfStream,
+    TryAgain,
+    Error
+};
+
 // 解封装器：打开容器、提供流信息、逐包读取。
 // 对外只暴露 core::MediaInfo 和自己的 Packet，不出现任何 FFmpeg 类型。
 class Demuxer {
@@ -27,8 +39,8 @@ public:
 
     const core::MediaInfo& info() const { return m_info; }
 
-    // 读一个包：1 = 读到，0 = 文件结束，-1 = 出错
-    int readPacket(Packet& packet);
+    // 读一个包。非 Ok 时 error 可能带原因（EndOfStream/TryAgain 通常为空）
+    ReadResult readPacket(Packet& packet, std::string& error);
 
 private:
     // 同模块内的解码器需要拿到原生上下文去取 codecpar；

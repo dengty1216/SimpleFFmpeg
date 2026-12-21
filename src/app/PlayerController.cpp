@@ -159,14 +159,20 @@ bool PlayerController::fillFrameQueue(QString& errorMessage)
     const int videoIndex = m_decoder.streamInfo().index;
 
     while (m_pendingFrames.empty()) {
-        const int read = m_demuxer.readPacket(m_packet);
+        const media::ReadResult read = m_demuxer.readPacket(m_packet, error);
 
-        if (read < 0) {
-            errorMessage = QStringLiteral("读包出错");
+        if (read == media::ReadResult::Error) {
+            errorMessage = toQString(error);
             return false;
         }
 
-        if (read == 0) {
+        if (read == media::ReadResult::TryAgain) {
+            // 本地文件同步读取不应出现；不能让外层误判为文件结束，也不能忙等
+            errorMessage = QStringLiteral("读包暂时无数据（TryAgain，本地文件不应出现）");
+            return false;
+        }
+
+        if (read == media::ReadResult::EndOfStream) {
             // 文件读完：必须 flush 一次，否则解码器里压着的最后几帧会丢
             if (!m_flushed) {
                 m_flushed = true;

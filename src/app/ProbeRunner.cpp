@@ -133,13 +133,19 @@ int runProbe(const ProbeOptions& options)
             break;
         }
 
-        const int read = demuxer.readPacket(packet);
-        if (read < 0) {
-            std::printf("[probe] 读包出错\n");
+        const media::ReadResult read = demuxer.readPacket(packet, error);
+        if (read == media::ReadResult::Error) {
+            std::printf("[probe] 读包出错: %s\n", error.c_str());
             failed = true;
             break;
         }
-        if (read == 0) {
+        if (read == media::ReadResult::TryAgain) {
+            // 本地文件同步读取不应出现；出现时不能当 EOF，也不忙等
+            std::printf("[probe] 读包暂时无数据（TryAgain，本地文件不应出现）\n");
+            failed = true;
+            break;
+        }
+        if (read == media::ReadResult::EndOfStream) {
             break;   // 文件结束
         }
         if (packet.streamIndex() != videoIndex) {

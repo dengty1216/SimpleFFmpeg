@@ -37,6 +37,13 @@ bool Demuxer::open(const std::string& path, std::string& error)
 {
     close();
 
+    // 提前验证 AVPacket 能否分配成功，避免读到第一个包才发现内存不足
+    Packet probe;
+    if (!probe.isValid()) {
+        error = "Packet 分配失败：av_packet_alloc 返回空（可能内存不足）";
+        return false;
+    }
+
     AVFormatContext* format = nullptr;
     int ret = avformat_open_input(&format, path.c_str(), nullptr, nullptr);
     if (ret < 0) {
@@ -65,27 +72,35 @@ void Demuxer::close()
     m_info = {};
 }
 
-int Demuxer::readPacket(Packet& packet)
+ReadResult Demuxer::readPacket(Packet& packet, std::string& error)
 {
-    if (!m_format || !packet.isValid()) {
-        return -1;
+    error.clear();
+
+    if (!m_format) {
+        error = "demuxer 尚未打开";
+        return ReadResult::Error;
+    }
+    if (!packet.isValid()) {
+        error = "Packet 无效：内部 AVPacket 未分配（可能内存不足）";
+        return ReadResult::Error;
     }
 
     // av_read_frame 要求目标包处于未引用状态，否则旧缓冲会泄漏
     packet.reset();
 
-    int ret = av_read_frame(m_format, packet.native());
+    const int ret = av_read_frame(m_format, packet.native());
     if (ret == AVERROR_EOF) {
-        return 0;
+        return ReadResult::EndOfStream;
     }
     if (ret == AVERROR(EAGAIN)) {
-        // 本地文件一般不会出现；真出现就当作暂时没数据
-        return 0;
+        // 本地文件一般不会出现；单独区分，避免上层误判为播放结束
+        return ReadResult::TryAgain;
     }
     if (ret < 0) {
-        return -1;
+        error = "av_read_frame: " + ffmpegErrorText(ret);
+        return ReadResult::Error;
     }
-    return 1;
+    return ReadResult::Ok;
 }
 
 void Demuxer::buildMediaInfo(const std::string& path)

@@ -18,7 +18,8 @@ namespace player::media {
 //       拷贝会导致双重释放，移动则是转移所有权。
 class Packet {
 public:
-    Packet();
+    // 不抛异常；分配失败时对象仍可构造，用 isValid() 判断
+    Packet() noexcept;
     ~Packet();
 
     Packet(Packet&& other) noexcept;
