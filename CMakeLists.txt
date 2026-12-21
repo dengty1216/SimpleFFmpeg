@@ -55,6 +55,7 @@ add_library(player_app STATIC
     src/app/PlayerController.h
     src/app/ProbeRunner.cpp
     src/app/ProbeRunner.h
+    src/core/BoundedQueue.h
 )
 target_include_directories(player_app PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(player_app PUBLIC Qt6::Core Qt6::Gui player_media)

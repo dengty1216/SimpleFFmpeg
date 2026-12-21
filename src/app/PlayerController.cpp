@@ -2,6 +2,7 @@
 
 #include <QTimer>
 
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -9,6 +10,10 @@ namespace player::app {
 namespace {
 
 constexpr double kDefaultFrameIntervalMs = 33.3;   // 帧率未知时的兜底（约 30fps）
+constexpr std::size_t kPacketQueueCapacity = 64;   // 压缩包队列上限（背压）
+constexpr std::size_t kFrameQueueCapacity = 4;     // 帧队列上限（背压，约 133ms @30fps）
+
+using Clock = std::chrono::steady_clock;
 
 // 帧率可能是 {0,0} 或 {0,1}，直接除会得到 inf/NaN，必须做区间钳制
 double frameIntervalFrom(const core::StreamInfo& stream)
@@ -36,6 +41,8 @@ QString toQString(const std::string& text)
 
 PlayerController::PlayerController(QObject* parent)
     : QObject(parent)
+    , m_packetQueue(kPacketQueueCapacity)
+    , m_frameQueue(kFrameQueueCapacity)
     , m_timer(new QTimer(this))
 {
     m_timer->setTimerType(Qt::PreciseTimer);
@@ -44,9 +51,9 @@ PlayerController::PlayerController(QObject* parent)
 
 PlayerController::~PlayerController()
 {
-    // 先停掉定时器，避免析构过程中回调再次进入
+    // 先停 UI 定时器，再通知并 join 工作线程，最后才允许析构 media 对象
     m_timer->stop();
-    m_pendingFrames.clear();
+    stopThreads();
     m_decoder.close();
     m_demuxer.close();
 }
@@ -68,12 +75,28 @@ bool PlayerController::openFile(const QString& path, QString& errorMessage)
     }
 
     m_info = m_demuxer.info();
+    m_videoStreamIndex = m_decoder.streamInfo().index;
     m_frameIntervalMs = frameIntervalFrom(m_decoder.streamInfo());
     m_timer->setInterval(static_cast<int>(m_frameIntervalMs + 0.5));
+
     m_eof = false;
-    m_flushed = false;
+    m_failed = false;
     m_playing = false;
-    m_pendingFrames.clear();
+
+    m_workerAbort.store(false);
+    m_workerFailed.store(false);
+    m_decodeFinished.store(false);
+    {
+        std::lock_guard<std::mutex> lock(m_errorMutex);
+        m_workerError.clear();
+    }
+    m_decodedFrameCount.store(0);
+    m_decodeCostUsTotal.store(0);
+    m_packetQueue.reset();
+    m_frameQueue.reset();
+
+    m_demuxThread = std::thread(&PlayerController::demuxLoop, this);
+    m_decodeThread = std::thread(&PlayerController::decodeLoop, this);
 
     emit stateChanged();
     return true;
@@ -84,16 +107,164 @@ void PlayerController::closeMedia()
     m_timer->stop();
     m_playing = false;
     m_eof = false;
-    m_flushed = false;
-    m_pendingFrames.clear();
+    m_failed = false;
+    m_videoStreamIndex = -1;
+    stopThreads();
     m_decoder.close();
     m_demuxer.close();
     emit stateChanged();
 }
 
+void PlayerController::stopThreads()
+{
+    m_workerAbort.store(true);
+    m_packetQueue.abort();
+    m_frameQueue.abort();
+
+    if (m_demuxThread.joinable()) {
+        m_demuxThread.join();
+    }
+    if (m_decodeThread.joinable()) {
+        m_decodeThread.join();
+    }
+
+    m_packetQueue.reset();
+    m_frameQueue.reset();
+    m_workerAbort.store(false);
+}
+
+void PlayerController::recordWorkerError(const std::string& message)
+{
+    // 先写错误文本再置失败标志：主线程看到标志时文本一定已经可见
+    std::lock_guard<std::mutex> lock(m_errorMutex);
+    if (m_workerFailed.load()) {
+        return;
+    }
+    m_workerError = message;
+    m_workerFailed.store(true, std::memory_order_release);
+}
+
+void PlayerController::demuxLoop()
+{
+    while (!m_workerAbort.load() && !m_workerFailed.load()) {
+        media::Packet packet;
+        std::string error;
+        const media::ReadResult read = m_demuxer.readPacket(packet, error);
+
+        if (m_workerAbort.load()) {
+            return;
+        }
+
+        if (read == media::ReadResult::Error) {
+            recordWorkerError("读包失败: " + error);
+            m_packetQueue.abort();   // 唤醒可能阻塞在 pop 的解码线程
+            return;
+        }
+        if (read == media::ReadResult::TryAgain) {
+            recordWorkerError("读包暂时无数据（TryAgain，本地文件不应出现）");
+            m_packetQueue.abort();
+            return;
+        }
+        if (read == media::ReadResult::EndOfStream) {
+            m_packetQueue.close();   // 生产者结束：解码线程取完剩余包后自行 flush
+            return;
+        }
+        if (packet.streamIndex() != m_videoStreamIndex) {
+            continue;   // 音频包在 S3 阶段仍不处理
+        }
+        if (!m_packetQueue.push(std::move(packet))) {
+            return;     // 被 abort 唤醒
+        }
+    }
+}
+
+void PlayerController::decodeLoop()
+{
+    std::string error;
+    std::vector<core::FrameInfo> produced;
+
+    while (!m_workerAbort.load()) {
+        media::Packet packet;
+        if (!m_packetQueue.pop(packet)) {
+            break;   // EOF（队列 close 后取空）或被 abort
+        }
+        if (m_workerAbort.load()) {
+            break;
+        }
+
+        produced.clear();
+        const auto start = Clock::now();
+        const media::SendResult result = m_decoder.pushPacket(packet, produced, error);
+        const auto costUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                Clock::now() - start).count();
+
+        if (result == media::SendResult::Error) {
+            recordWorkerError("解码失败: " + error);
+            m_packetQueue.abort();   // 唤醒可能阻塞在 push 的 demux 线程
+            m_frameQueue.abort();
+            m_decodeFinished.store(true);
+            return;
+        }
+        if (result == media::SendResult::EndOfStream) {
+            break;
+        }
+
+        if (!produced.empty()) {
+            m_decodeCostUsTotal.fetch_add(static_cast<std::uint64_t>(costUs));
+            m_decodedFrameCount.fetch_add(static_cast<std::uint64_t>(produced.size()));
+        }
+
+        bool queued = true;
+        for (auto& frame : produced) {
+            if (!m_frameQueue.push(std::move(frame))) {
+                queued = false;
+                break;
+            }
+        }
+        if (!queued) {
+            break;   // 被 abort 唤醒
+        }
+    }
+
+    if (m_workerAbort.load() || m_workerFailed.load()) {
+        if (m_workerFailed.load()) {
+            m_frameQueue.abort();
+            m_decodeFinished.store(true);
+        }
+        return;
+    }
+
+    // 文件读完必须 flush 一次，否则解码器里压着的最后几帧会丢
+    produced.clear();
+    const auto flushStart = Clock::now();
+    const media::SendResult flushResult = m_decoder.flush(produced, error);
+    const auto flushCostUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 Clock::now() - flushStart).count();
+
+    if (flushResult == media::SendResult::Error) {
+        recordWorkerError("解码 flush 失败: " + error);
+        m_frameQueue.abort();
+        m_decodeFinished.store(true);
+        return;
+    }
+    if (!produced.empty()) {
+        m_decodeCostUsTotal.fetch_add(static_cast<std::uint64_t>(flushCostUs));
+        m_decodedFrameCount.fetch_add(static_cast<std::uint64_t>(produced.size()));
+    }
+
+    for (auto& frame : produced) {
+        if (!m_frameQueue.push(std::move(frame))) {
+            return;   // 被 abort，不标记完成
+        }
+    }
+
+    m_frameQueue.close();
+    m_decodeFinished.store(true);
+}
+
 void PlayerController::play()
 {
-    if (!isOpen() || m_playing || m_eof) {
+    if (!isOpen() || m_playing || m_eof || m_failed) {
         return;
     }
     m_playing = true;
@@ -122,19 +293,34 @@ void PlayerController::togglePlayPause()
 
 void PlayerController::onTick()
 {
-    if (m_pendingFrames.empty()) {
-        QString errorMessage;
-        if (!fillFrameQueue(errorMessage)) {
-            m_timer->stop();
-            m_playing = false;
-            emit errorOccurred(errorMessage);
-            emit stateChanged();
-            return;
+    if (m_workerFailed.load(std::memory_order_acquire)) {
+        QString message;
+        {
+            std::lock_guard<std::mutex> lock(m_errorMutex);
+            message = toQString(m_workerError);
         }
+        if (message.isEmpty()) {
+            message = QStringLiteral("后台解码线程出错");
+        }
+        m_timer->stop();
+        m_playing = false;
+        m_failed = true;
+        emit errorOccurred(message);
+        emit stateChanged();
+        return;
     }
 
-    if (m_pendingFrames.empty()) {
-        // 读完了，也没有残留帧：停在最后一帧上
+    core::FrameInfo frame;
+    if (m_frameQueue.tryPop(frame)) {
+        // QImage 借用 FrameInfo 的缓冲，copy 一次脱开 frame 的局部生命周期
+        const QImage borrowed(frame.rgba.data(), frame.width, frame.height, frame.stride,
+                              QImage::Format_RGBA8888);
+        emit frameReady(borrowed.copy());
+        return;
+    }
+
+    if (m_decodeFinished.load(std::memory_order_acquire) && m_frameQueue.isClosed()) {
+        // 后台已经读完并 flush，队列也取空：停在最后一帧上
         m_timer->stop();
         m_playing = false;
         m_eof = true;
@@ -142,69 +328,7 @@ void PlayerController::onTick()
         return;
     }
 
-    core::FrameInfo frame = std::move(m_pendingFrames.front());
-    m_pendingFrames.pop_front();
-
-    // QImage 借用 FrameInfo 的缓冲，必须 copy 才能脱开它的生命周期。
-    // 代价是每帧一次 memcpy；S3 会改成跨线程传共享缓冲，这里先保证正确。
-    const QImage borrowed(frame.rgba.data(), frame.width, frame.height, frame.stride,
-                          QImage::Format_RGBA8888);
-    emit frameReady(borrowed.copy());
-}
-
-bool PlayerController::fillFrameQueue(QString& errorMessage)
-{
-    std::string error;
-    std::vector<core::FrameInfo> produced;
-    const int videoIndex = m_decoder.streamInfo().index;
-
-    while (m_pendingFrames.empty()) {
-        const media::ReadResult read = m_demuxer.readPacket(m_packet, error);
-
-        if (read == media::ReadResult::Error) {
-            errorMessage = toQString(error);
-            return false;
-        }
-
-        if (read == media::ReadResult::TryAgain) {
-            // 本地文件同步读取不应出现；不能让外层误判为文件结束，也不能忙等
-            errorMessage = QStringLiteral("读包暂时无数据（TryAgain，本地文件不应出现）");
-            return false;
-        }
-
-        if (read == media::ReadResult::EndOfStream) {
-            // 文件读完：必须 flush 一次，否则解码器里压着的最后几帧会丢
-            if (!m_flushed) {
-                m_flushed = true;
-                produced.clear();
-                const media::SendResult result = m_decoder.flush(produced, error);
-                if (result == media::SendResult::Error) {
-                    errorMessage = toQString(error);
-                    return false;
-                }
-                for (auto& frame : produced) {
-                    m_pendingFrames.push_back(std::move(frame));
-                }
-            }
-            return true;   // 可能为空，由调用方判定"播放结束"
-        }
-
-        if (m_packet.streamIndex() != videoIndex) {
-            continue;      // 音频包在 S2 阶段仍不处理
-        }
-
-        produced.clear();
-        const media::SendResult result = m_decoder.pushPacket(m_packet, produced, error);
-        if (result == media::SendResult::Error) {
-            errorMessage = toQString(error);
-            return false;
-        }
-        for (auto& frame : produced) {
-            m_pendingFrames.push_back(std::move(frame));
-        }
-    }
-
-    return true;
+    // 队列暂时为空：后台线程序列还在解码，保留定时器等下一 tick
 }
 
 QString PlayerController::mediaSummary() const
@@ -220,6 +344,25 @@ QString PlayerController::mediaSummary() const
         .arg(stream.height)
         .arg(stream.frameRate.toDouble(), 0, 'f', 3)
         .arg(m_info.durationUs / 1000000.0, 0, 'f', 2);
+}
+
+QString PlayerController::statsSummary() const
+{
+    const qulonglong packetQueued = static_cast<qulonglong>(m_packetQueue.size());
+    const qulonglong packetCapacity = static_cast<qulonglong>(m_packetQueue.capacity());
+    const qulonglong frameQueued = static_cast<qulonglong>(m_frameQueue.size());
+    const qulonglong frameCapacity = static_cast<qulonglong>(m_frameQueue.capacity());
+    const qulonglong frames = static_cast<qulonglong>(m_decodedFrameCount.load());
+    const qulonglong costUs = static_cast<qulonglong>(m_decodeCostUsTotal.load());
+    const double avgMs = frames > 0
+        ? (static_cast<double>(costUs) / 1000.0) / static_cast<double>(frames)
+        : 0.0;
+
+    return QStringLiteral("包队列 %1/%2  帧队列 %3/%4  解码 %5 ms/帧  已解 %6 帧  丢帧 0")
+        .arg(packetQueued).arg(packetCapacity)
+        .arg(frameQueued).arg(frameCapacity)
+        .arg(avgMs, 0, 'f', 2)
+        .arg(frames);
 }
 
 QSize PlayerController::videoSize() const

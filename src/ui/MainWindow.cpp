@@ -12,6 +12,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScreen>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -27,7 +28,7 @@ MainWindow::MainWindow(QWidget* parent)
 
 void MainWindow::setupUi()
 {
-    setWindowTitle(QStringLiteral("SimpleFFmpeg · S2 单线程播放"));
+    setWindowTitle(QStringLiteral("SimpleFFmpeg · S3 多线程播放"));
     resize(960, 600);
 
     m_controller = new player::app::PlayerController(this);
@@ -42,6 +43,9 @@ void MainWindow::setupUi()
     m_statusLabel = new QLabel(QStringLiteral("就绪"), this);
     m_statusLabel->setStyleSheet(QStringLiteral("color: #888888;"));
 
+    m_statsLabel = new QLabel(this);
+    m_statsLabel->setStyleSheet(QStringLiteral("color: #888888;"));
+
     m_fillCheck = new QCheckBox(QStringLiteral("填充窗口（裁剪）"), this);
     m_fillCheck->setToolTip(
         QStringLiteral("窗口比例与视频不一致时，裁剪画面边缘填满窗口"));
@@ -55,12 +59,22 @@ void MainWindow::setupUi()
 
     m_video = new VideoWidget(this);
 
+    auto* bottom = new QHBoxLayout;
+    bottom->addWidget(m_statusLabel);
+    bottom->addStretch(1);
+    bottom->addWidget(m_statsLabel);
+
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
     root->addLayout(toolbar);
     root->addWidget(m_video, 1);
-    root->addWidget(m_statusLabel);
+    root->addLayout(bottom);
+
+    m_statsTimer = new QTimer(this);
+    m_statsTimer->setInterval(200);
+    connect(m_statsTimer, &QTimer::timeout, this, &MainWindow::updateStats);
+    m_statsTimer->start();
 
     connect(m_openButton, &QPushButton::clicked, this, &MainWindow::openMediaFile);
     connect(m_playButton, &QPushButton::clicked,
@@ -97,7 +111,7 @@ void MainWindow::openMediaFile()
 
     m_currentFile = QFileInfo(path).fileName();
     m_infoLabel->setText(m_controller->mediaSummary());
-    setWindowTitle(QStringLiteral("SimpleFFmpeg · S2 · %1").arg(m_currentFile));
+    setWindowTitle(QStringLiteral("SimpleFFmpeg · S3 · %1").arg(m_currentFile));
     m_statusLabel->setText(QStringLiteral("已打开"));
 
     m_video->clearImage();
@@ -212,13 +226,16 @@ void MainWindow::updateUiState()
 {
     const bool open = m_controller->isOpen();
     const bool finished = m_controller->isFinished();
+    const bool failed = m_controller->isFailed();
 
-    m_playButton->setEnabled(open && !finished);
+    m_playButton->setEnabled(open && !finished && !failed);
     m_playButton->setText(m_controller->isPlaying() ? QStringLiteral("暂停")
                                                    : QStringLiteral("播放"));
 
     if (!open) {
         m_statusLabel->setText(QStringLiteral("就绪"));
+    } else if (failed) {
+        m_statusLabel->setText(QStringLiteral("播放出错"));
     } else if (finished) {
         m_statusLabel->setText(QStringLiteral("播放结束"));
     } else if (m_controller->isPlaying()) {
@@ -226,6 +243,11 @@ void MainWindow::updateUiState()
     } else {
         m_statusLabel->setText(QStringLiteral("已暂停"));
     }
+}
+
+void MainWindow::updateStats()
+{
+    m_statsLabel->setText(m_controller->statsSummary());
 }
 
 void MainWindow::showError(const QString& message)

@@ -6,6 +6,7 @@
 class QCheckBox;
 class QLabel;
 class QPushButton;
+class QTimer;
 
 namespace player::app {
 class PlayerController;
@@ -28,6 +29,7 @@ private:
     void openMediaFile();
     void fitWindowToVideo();
     void updateUiState();
+    void updateStats();
     void showError(const QString& message);
 
     player::app::PlayerController* m_controller = nullptr;
@@ -37,6 +39,8 @@ private:
     QCheckBox*                     m_fillCheck = nullptr;
     QLabel*                        m_infoLabel = nullptr;
     QLabel*                        m_statusLabel = nullptr;
+    QLabel*                        m_statsLabel = nullptr;
+    QTimer*                        m_statsTimer = nullptr;
 
     QString m_currentFile;
 };
