@@ -1,5 +1,6 @@
 #include "app/PlayerController.h"
 
+#include <QMetaObject>
 #include <QTimer>
 
 #include <chrono>
@@ -135,13 +136,48 @@ void PlayerController::stopThreads()
 
 void PlayerController::recordWorkerError(const std::string& message)
 {
-    // 先写错误文本再置失败标志：主线程看到标志时文本一定已经可见
-    std::lock_guard<std::mutex> lock(m_errorMutex);
-    if (m_workerFailed.load()) {
+    // 先写错误文本再置失败标志：主线程看到标志时文本一定已经可见；只记录第一条错误
+    bool firstError = false;
+    {
+        std::lock_guard<std::mutex> lock(m_errorMutex);
+        if (!m_workerFailed.load()) {
+            m_workerError = message;
+            m_workerFailed.store(true, std::memory_order_release);
+            firstError = true;
+        }
+    }
+
+    if (firstError) {
+        // 工作线程不直接碰 UI；投递到 PlayerController 所在的主线程处理。
+        // 以 this 作为 context：对象销毁时 Qt 会丢弃尚未执行的 queued 调用。
+        QMetaObject::invokeMethod(this, [this] { handleWorkerFailure(); }, Qt::QueuedConnection);
+    }
+}
+
+void PlayerController::handleWorkerFailure()
+{
+    // 只在主线程调用：queued 调用和 onTick 可能同时到达，m_failed 保证只处理一次
+    if (m_failed) {
         return;
     }
-    m_workerError = message;
-    m_workerFailed.store(true, std::memory_order_release);
+    if (!m_workerFailed.load(std::memory_order_acquire)) {
+        return;   // 旧文件残留的 queued 调用：openFile/closeMedia 已重置状态
+    }
+
+    QString message;
+    {
+        std::lock_guard<std::mutex> lock(m_errorMutex);
+        message = toQString(m_workerError);
+    }
+    if (message.isEmpty()) {
+        message = QStringLiteral("后台解码线程出错");
+    }
+
+    m_timer->stop();
+    m_playing = false;
+    m_failed = true;
+    emit errorOccurred(message);
+    emit stateChanged();
 }
 
 void PlayerController::demuxLoop()
@@ -313,19 +349,7 @@ void PlayerController::togglePlayPause()
 void PlayerController::onTick()
 {
     if (m_workerFailed.load(std::memory_order_acquire)) {
-        QString message;
-        {
-            std::lock_guard<std::mutex> lock(m_errorMutex);
-            message = toQString(m_workerError);
-        }
-        if (message.isEmpty()) {
-            message = QStringLiteral("后台解码线程出错");
-        }
-        m_timer->stop();
-        m_playing = false;
-        m_failed = true;
-        emit errorOccurred(message);
-        emit stateChanged();
+        handleWorkerFailure();
         return;
     }
 

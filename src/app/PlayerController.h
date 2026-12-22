@@ -71,6 +71,7 @@ private:
     void decodeLoop();
     void stopThreads();
     void recordWorkerError(const std::string& message);
+    void handleWorkerFailure();
 
     media::Demuxer      m_demuxer;
     media::VideoDecoder m_decoder;
