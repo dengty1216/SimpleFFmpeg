@@ -24,6 +24,37 @@ std::int64_t toMicroseconds(std::int64_t value, AVRational timeBase)
     return av_rescale_q(value, timeBase, AV_TIME_BASE_Q);
 }
 
+// 封面图（attached_pic）在容器里也是 video stream，但不是可播放的视频流
+bool isAttachedPicture(const AVStream* stream)
+{
+    return stream != nullptr && (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
+}
+
+// 选最好的视频流，但跳过 attached_pic
+int findBestVideoStream(AVFormatContext* format)
+{
+    if (!format) {
+        return -1;
+    }
+
+    const int candidate = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (candidate >= 0
+        && static_cast<unsigned int>(candidate) < format->nb_streams
+        && !isAttachedPicture(format->streams[candidate])) {
+        return candidate;
+    }
+
+    for (unsigned int i = 0; i < format->nb_streams; ++i) {
+        AVStream* stream = format->streams[i];
+        if (stream && stream->codecpar
+            && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO
+            && !isAttachedPicture(stream)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 }  // namespace
 
 Demuxer::Demuxer() = default;
@@ -113,12 +144,17 @@ void Demuxer::buildMediaInfo(const std::string& path)
         m_info.formatLongName = m_format->iformat->long_name ? m_format->iformat->long_name : "";
     }
 
-    // format->duration 的单位就是 AV_TIME_BASE（微秒）
-    m_info.durationUs = (m_format->duration != AV_NOPTS_VALUE) ? m_format->duration : 0;
+    // format->duration 的单位就是 AV_TIME_BASE（微秒），缺失时统一归 0 并用 hasDuration 标记
+    m_info.durationUs = 0;
+    m_info.hasDuration = false;
+    if (m_format->duration != AV_NOPTS_VALUE && m_format->duration > 0) {
+        m_info.durationUs = m_format->duration;
+        m_info.hasDuration = true;
+    }
     m_info.bitRate = m_format->bit_rate;
 
-    // 让 FFmpeg 帮我们挑最合适的音视频流，比"取第一个"可靠
-    const int videoIndex = av_find_best_stream(m_format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    // 让 FFmpeg 帮我们挑最合适的音视频流，比"取第一个"可靠；视频流跳过 attached_pic
+    const int videoIndex = findBestVideoStream(m_format);
     const int audioIndex = av_find_best_stream(m_format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     m_info.videoStreamIndex = (videoIndex >= 0) ? videoIndex : -1;
     m_info.audioStreamIndex = (audioIndex >= 0) ? audioIndex : -1;
@@ -126,10 +162,11 @@ void Demuxer::buildMediaInfo(const std::string& path)
     for (unsigned int i = 0; i < m_format->nb_streams; ++i) {
         AVStream* stream = m_format->streams[i];
         const AVCodecParameters* parameters = stream->codecpar;
+        const bool attachedPic = isAttachedPicture(stream);
 
         core::StreamInfo info;
         info.index = static_cast<int>(i);
-        info.isVideo = (parameters->codec_type == AVMEDIA_TYPE_VIDEO);
+        info.isVideo = (parameters->codec_type == AVMEDIA_TYPE_VIDEO) && !attachedPic;
         info.isAudio = (parameters->codec_type == AVMEDIA_TYPE_AUDIO);
 
         info.codecName = avcodec_get_name(parameters->codec_id);
@@ -149,8 +186,11 @@ void Demuxer::buildMediaInfo(const std::string& path)
         }
 
         info.timeBase = {stream->time_base.num, stream->time_base.den};
-        if (stream->duration > 0) {
+        info.durationUs = 0;
+        info.hasDuration = false;
+        if (stream->duration != AV_NOPTS_VALUE && stream->duration > 0) {
             info.durationUs = toMicroseconds(stream->duration, stream->time_base);
+            info.hasDuration = info.durationUs > 0;
         }
 
         m_info.streams.push_back(std::move(info));

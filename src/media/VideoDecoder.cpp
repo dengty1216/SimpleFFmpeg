@@ -35,8 +35,9 @@ bool VideoDecoder::open(const Demuxer& demuxer, std::string& error)
     }
 
     AVFormatContext* format = demuxer.native();
-    const int streamIndex = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (streamIndex < 0) {
+    // 沿用 Demuxer 选出的视频流索引，避免把 attached_pic（封面图）当成可播放视频
+    const int streamIndex = demuxer.info().videoStreamIndex;
+    if (streamIndex < 0 || static_cast<unsigned int>(streamIndex) >= format->nb_streams) {
         error = "没有可用的视频流";
         return false;
     }

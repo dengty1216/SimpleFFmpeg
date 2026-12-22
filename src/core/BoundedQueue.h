@@ -8,6 +8,13 @@
 
 namespace player::core {
 
+// push 的失败原因：调用方需要区分“正常关闭”和“强制中止”
+enum class PushResult {
+    Ok,
+    Closed,
+    Aborted
+};
+
 // 有界阻塞队列：生产者满则等待，消费者空则等待。
 // 纯 C++，不依赖 Qt / FFmpeg，方便后续在 Linux 下配合 TSan 验证。
 //
@@ -26,20 +33,23 @@ public:
     BoundedQueue(const BoundedQueue&) = delete;
     BoundedQueue& operator=(const BoundedQueue&) = delete;
 
-    // 阻塞直到有空间。成功返回 true；abort/close 时返回 false。
-    bool push(T value)
+    // 阻塞直到有空间。成功返回 Ok；abort/close 时返回对应原因。
+    PushResult push(T value)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_cv.wait(lock, [this] {
             return m_aborted || m_closed || m_queue.size() < m_capacity;
         });
-        if (m_aborted || m_closed) {
-            return false;
+        if (m_aborted) {
+            return PushResult::Aborted;
+        }
+        if (m_closed) {
+            return PushResult::Closed;
         }
         m_queue.push_back(std::move(value));
         lock.unlock();
         m_cv.notify_all();
-        return true;
+        return PushResult::Ok;
     }
 
     // 阻塞直到有元素。成功返回 true；abort 或 close 且队列已空时返回 false。

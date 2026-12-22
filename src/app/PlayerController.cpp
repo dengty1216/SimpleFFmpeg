@@ -157,12 +157,14 @@ void PlayerController::demuxLoop()
 
         if (read == media::ReadResult::Error) {
             recordWorkerError("读包失败: " + error);
-            m_packetQueue.abort();   // 唤醒可能阻塞在 pop 的解码线程
+            m_packetQueue.abort();
+            m_frameQueue.abort();    // 同时唤醒可能阻塞在 push 的解码线程
             return;
         }
         if (read == media::ReadResult::TryAgain) {
             recordWorkerError("读包暂时无数据（TryAgain，本地文件不应出现）");
             m_packetQueue.abort();
+            m_frameQueue.abort();
             return;
         }
         if (read == media::ReadResult::EndOfStream) {
@@ -172,8 +174,15 @@ void PlayerController::demuxLoop()
         if (packet.streamIndex() != m_videoStreamIndex) {
             continue;   // 音频包在 S3 阶段仍不处理
         }
-        if (!m_packetQueue.push(std::move(packet))) {
-            return;     // 被 abort 唤醒
+        const core::PushResult pushResult = m_packetQueue.push(std::move(packet));
+        if (pushResult == core::PushResult::Aborted) {
+            return;
+        }
+        if (pushResult == core::PushResult::Closed) {
+            // 生产端运行期间包队列不该被 close；显式记录错误，不静默当成 abort
+            recordWorkerError("包队列在写包时已关闭");
+            m_frameQueue.abort();
+            return;
         }
     }
 }
@@ -183,12 +192,12 @@ void PlayerController::decodeLoop()
     std::string error;
     std::vector<core::FrameInfo> produced;
 
-    while (!m_workerAbort.load()) {
+    while (!m_workerAbort.load() && !m_workerFailed.load()) {
         media::Packet packet;
         if (!m_packetQueue.pop(packet)) {
             break;   // EOF（队列 close 后取空）或被 abort
         }
-        if (m_workerAbort.load()) {
+        if (m_workerAbort.load() || m_workerFailed.load()) {
             break;
         }
 
@@ -216,13 +225,17 @@ void PlayerController::decodeLoop()
 
         bool queued = true;
         for (auto& frame : produced) {
-            if (!m_frameQueue.push(std::move(frame))) {
+            const core::PushResult pushResult = m_frameQueue.push(std::move(frame));
+            if (pushResult != core::PushResult::Ok) {
                 queued = false;
+                if (pushResult == core::PushResult::Closed) {
+                    recordWorkerError("帧队列在推帧时已关闭");
+                }
                 break;
             }
         }
         if (!queued) {
-            break;   // 被 abort 唤醒
+            break;   // 被 abort 唤醒，或队列被意外关闭
         }
     }
 
@@ -253,8 +266,14 @@ void PlayerController::decodeLoop()
     }
 
     for (auto& frame : produced) {
-        if (!m_frameQueue.push(std::move(frame))) {
+        const core::PushResult pushResult = m_frameQueue.push(std::move(frame));
+        if (pushResult == core::PushResult::Aborted) {
             return;   // 被 abort，不标记完成
+        }
+        if (pushResult == core::PushResult::Closed) {
+            recordWorkerError("帧队列在 flush 推帧时已关闭");
+            m_decodeFinished.store(true);
+            return;
         }
     }
 
@@ -338,12 +357,15 @@ QString PlayerController::mediaSummary() const
     }
 
     const core::StreamInfo& stream = m_decoder.streamInfo();
-    return QStringLiteral("%1  %2x%3  %4 fps  %5 s")
+    const QString duration = m_info.hasDuration
+        ? QStringLiteral("%1 s").arg(m_info.durationUs / 1000000.0, 0, 'f', 2)
+        : QStringLiteral("时长未知");
+    return QStringLiteral("%1  %2x%3  %4 fps  %5")
         .arg(toQString(stream.codecName))
         .arg(stream.width)
         .arg(stream.height)
         .arg(stream.frameRate.toDouble(), 0, 'f', 3)
-        .arg(m_info.durationUs / 1000000.0, 0, 'f', 2);
+        .arg(duration);
 }
 
 QString PlayerController::statsSummary() const

@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace player::app {
@@ -23,27 +24,39 @@ double elapsedMs(Clock::time_point start)
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+std::string durationText(bool hasDuration, std::int64_t durationUs)
+{
+    if (!hasDuration) {
+        return "unknown";
+    }
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.3f s", durationUs / 1000000.0);
+    return buffer;
+}
+
 void printMediaInfo(const core::MediaInfo& info)
 {
     std::printf("[probe] path      : %s\n", info.path.c_str());
     std::printf("[probe] format    : %s (%s)\n",
                 info.formatName.c_str(), info.formatLongName.c_str());
-    std::printf("[probe] duration  : %.3f s\n", info.durationUs / 1000000.0);
+    std::printf("[probe] duration  : %s\n",
+                durationText(info.hasDuration, info.durationUs).c_str());
     std::printf("[probe] bitrate   : %.2f Mbps\n", info.bitRate / 1000000.0);
     std::printf("[probe] streams   : %zu\n", info.streams.size());
 
     for (const auto& stream : info.streams) {
+        const std::string duration = durationText(stream.hasDuration, stream.durationUs);
         if (stream.isVideo) {
-            std::printf("  #%d video  %-8s %-24s %dx%d %.3f fps %-10s tb=%d/%d %.3f s\n",
+            std::printf("  #%d video  %-8s %-24s %dx%d %.3f fps %-10s tb=%d/%d %s\n",
                         stream.index, stream.codecName.c_str(), stream.codecLongName.c_str(),
                         stream.width, stream.height, stream.frameRate.toDouble(),
                         stream.pixelFormat.c_str(), stream.timeBase.num, stream.timeBase.den,
-                        stream.durationUs / 1000000.0);
+                        duration.c_str());
         } else if (stream.isAudio) {
-            std::printf("  #%d audio  %-8s %-24s tb=%d/%d %.3f s\n",
+            std::printf("  #%d audio  %-8s %-24s tb=%d/%d %s\n",
                         stream.index, stream.codecName.c_str(), stream.codecLongName.c_str(),
                         stream.timeBase.num, stream.timeBase.den,
-                        stream.durationUs / 1000000.0);
+                        duration.c_str());
         } else {
             std::printf("  #%d other  %-8s\n", stream.index, stream.codecName.c_str());
         }

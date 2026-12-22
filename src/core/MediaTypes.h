@@ -31,6 +31,7 @@ struct StreamInfo {
     // 时间
     Rational         timeBase;      // 该流的时间基，PTS 乘它才是秒
     std::int64_t     durationUs = 0;
+    bool             hasDuration = false;   // false 表示容器未提供有效时长
 };
 
 // 一个媒体文件整体的信息
@@ -39,6 +40,7 @@ struct MediaInfo {
     std::string              formatName;
     std::string              formatLongName;
     std::int64_t             durationUs = 0;
+    bool                     hasDuration = false;   // false 表示容器未提供有效时长
     std::int64_t             bitRate = 0;
     std::vector<StreamInfo>  streams;
     int                      videoStreamIndex = -1;
